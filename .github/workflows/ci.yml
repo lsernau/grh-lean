@@ -1,0 +1,90 @@
+# CI for grh-lean — two independent Lake projects (grh/, grh-compact/),
+# each on leanprover/lean4:v4.35.0 per its own lean-toolchain.
+#
+# Shape mirrors the estate Lean pattern (kagami
+# .github/templates/lean-proof-gate.yml): checkout, lean-action toolchain
+# provisioning (reads the per-project lean-toolchain and runs
+# `lake exe cache get` under the hood), then a raw `lake build` step so
+# the compiler exit code is the verdict. Deliberate deviations:
+#   * runs-on ubuntu-latest (GitHub-hosted): lsernau/grh-lean has no
+#     self-hosted runners registered, unlike the estate repos the
+#     template targets ([self-hosted, lean] would queue forever here).
+#   * no LAKE_PKG_URL_MAP env: grh-lean's lake-manifest.json pins
+#     mathlib by git URL (https://github.com/leanprover-community/mathlib4),
+#     not via Reservoir, so the URL-drift seam the env guards is absent.
+#   * no lean-cache-link composite: that wiring links a Kagami shared
+#     Mathlib store into packages/kagami_lean; these projects are
+#     standalone Mathlib consumers, so `lake exe cache get` (via
+#     lean-action) is the equivalent cache wiring.
+#   * explicit actions/cache owns .lake: lean-action's use-github-cache
+#     is disabled so the manifest-keyed cache below is the single holder.
+#   * matrix over the two Lake projects instead of one build: each
+#     folder is its own Lake project with its own lake-manifest.json.
+name: Lean CI
+
+"on":
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  lean:
+    name: Lean build (${{ matrix.project }})
+    runs-on: ubuntu-latest
+    # README build estimate: 1-2 hours on 12 cores / 24 GB. A hosted
+    # runner (4 cores) needs proportionally longer cold, so the job
+    # takes the hosted maximum; if a cold tree exceeds it, split into
+    # chained legs rather than re-cutting the build (template law).
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [grh, grh-compact]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Deletes nothing this job uses (dotnet/android/ghc/julia/swift are
+      # never touched by `lake build`); guards against the stock image
+      # running out of disk mid-build (template precedent).
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/local/julia* /usr/share/swift || true
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
+
+      - name: Cache Lake build (.lake)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ matrix.project }}/.lake
+          key: ${{ runner.os }}-lake-${{ matrix.project }}-${{ hashFiles('**/lake-manifest.json') }}
+          restore-keys: |
+            ${{ runner.os }}-lake-${{ matrix.project }}-
+
+      # Per-project toolchain from the project's own lean-toolchain
+      # (v4.35.0) + `lake exe cache get` for the Mathlib oleans, both
+      # under the hood. build/test/lint off: the next step runs the raw
+      # `lake build` so its exit code is the verdict.
+      - name: Set up Lean toolchain + Mathlib cache
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1.7.1
+        with:
+          auto-config: "true"
+          build: "false"
+          test: "false"
+          lint: "false"
+          lake-package-directory: ${{ matrix.project }}
+          use-github-cache: "false"
+
+      - name: Build (lake build)
+        working-directory: ${{ matrix.project }}
+        run: lake build
